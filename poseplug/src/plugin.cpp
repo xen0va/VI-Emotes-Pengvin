@@ -15,17 +15,13 @@
 //
 // Clips: <game>/scripts/vi_emotes/poses/<clip>.vian, then <game>/scripts/vi_emotes/fortnite/poses/
 
-#include <vise.hpp>
+#include "port.hpp"
 
 #include "pose_core.hpp"
 
-#include <windows.h>
-#include <xaudio2.h>
-
-#pragma comment(lib, "user32.lib")
-
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -35,6 +31,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -95,14 +93,14 @@ constexpr GameFn kPauseUserFn{0x0523C900u, {0x8A, 0x05, 0xDA, 0x19, 0x98, 0x05, 
 constexpr GameFn kPauseSysFn{0x0523C910u, {0x0F, 0xB6, 0x05, 0xCA, 0x19, 0x98, 0x05, 0xC3, 0xCC, 0xCC}};
 constexpr GameFn kAudioEngineFn{0x052459F0u, {0x48, 0x8B, 0x05, 0xC1, 0x30, 0x2B, 0x02, 0xC3, 0xCC, 0xCC}};
 
-using EvalPoseFn = uintptr_t(void* state, float* frame, uint8_t* records, uintptr_t defaults);
-using JobFn = uint8_t(void* job);
-using HandleToEntityFn = void*(const void* handle16);
-using EntityToHandleFn = void(void* entity, void* out_handle16, int type);
-using PedSkeletonFn = void*(void* ped);
-using BoneIndexFn = int(void* ped, uint32_t tag);
-using ParentOfFn = int(void* state, int bone);
-using QueryPedGridFn = int(void* grid, const float* center_vec4, float radius, void* out_entries, int max_results, uint8_t flag);
+using EvalPoseFn = uintptr_t TITLE_ABI(void* state, float* frame, uint8_t* records, uintptr_t defaults);
+using JobFn = uint8_t TITLE_ABI(void* job);
+using HandleToEntityFn = void* TITLE_ABI(const void* handle16);
+using EntityToHandleFn = void TITLE_ABI(void* entity, void* out_handle16, int type);
+using PedSkeletonFn = void* TITLE_ABI(void* ped);
+using BoneIndexFn = int TITLE_ABI(void* ped, uint32_t tag);
+using ParentOfFn = int TITLE_ABI(void* state, int bone);
+using QueryPedGridFn = int TITLE_ABI(void* grid, const float* center_vec4, float radius, void* out_entries, int max_results, uint8_t flag);
 
 enum PassKind : int { kPassPose = 0, kPassCloth = 1, kPassExpr = 2, kPassFastPose = 3 };
 
@@ -208,9 +206,8 @@ struct Slot {
 };
 
 struct Plugin {
-    vise::Host host{nullptr};
+    const VieHost* host = nullptr;
     uint64_t base = 0;
-    vise_handle_t hook{}, fast_pose_hook{}, cloth_hook{}, expr_hook{}, tick{}, sub{};
     EvalPoseFn* original = nullptr;
     JobFn* fast_pose_original = nullptr;
     JobFn* cloth_original = nullptr;
@@ -249,386 +246,50 @@ struct Plugin {
     std::atomic<uint32_t> last_pause_flags{0};
     std::atomic<double> last_resume_dt{-1.0};
     std::atomic<bool> pause_stop{false};
-    HANDLE pause_thread = nullptr;
+    std::thread pause_thread;
     bool last_reported_paused = false;
 
-    // Mouse wheel hook while the emote wheel is open
-    std::atomic<bool> wheel_open{false};
-    std::atomic<int> wheel_accum{0};
-    DWORD self_pid = 0;
-    DWORD wheel_tid = 0;
-    HANDLE wheel_thread = nullptr;
 };
 
-// ---- Sample-accurate XAudio2 emote music player (supports true pause/resume & gapless loops) ----
-
-struct WavData {
-    WAVEFORMATEX fmt{};
-    std::vector<uint8_t> pcm;
-};
-
-bool load_wav_file(const std::wstring& path, WavData& out)
-{
-    FILE* f = nullptr;
-    if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f)
-        return false;
-    uint8_t riff[12]{};
-    bool ok = (std::fread(riff, 1, 12, f) == 12 && std::memcmp(riff, "RIFF", 4) == 0 &&
-               std::memcmp(riff + 8, "WAVE", 4) == 0);
-    bool have_fmt = false;
-    bool have_data = false;
-    while (ok && (!have_fmt || !have_data)) {
-        uint8_t chdr[8]{};
-        if (std::fread(chdr, 1, 8, f) != 8)
-            break;
-        uint32_t csz = 0;
-        std::memcpy(&csz, chdr + 4, 4);
-        if (std::memcmp(chdr, "fmt ", 4) == 0 && csz >= 16 && csz <= 1024) {
-            std::vector<uint8_t> fb(csz);
-            if (std::fread(fb.data(), 1, csz, f) != csz) {
-                ok = false;
-                break;
-            }
-            std::memset(&out.fmt, 0, sizeof(out.fmt));
-            std::memcpy(&out.fmt, fb.data(), std::min<size_t>(csz, sizeof(WAVEFORMATEX)));
-            out.fmt.cbSize = 0;
-            if ((out.fmt.wFormatTag == WAVE_FORMAT_PCM || out.fmt.wFormatTag == WAVE_FORMAT_IEEE_FLOAT) &&
-                out.fmt.nChannels >= 1 && out.fmt.nChannels <= 8 && out.fmt.nSamplesPerSec >= 8000)
-                have_fmt = true;
-        } else if (std::memcmp(chdr, "data", 4) == 0 && csz > 0 && csz < 128u * 1024u * 1024u) {
-            out.pcm.resize(csz);
-            if (std::fread(out.pcm.data(), 1, csz, f) != csz) {
-                ok = false;
-                break;
-            }
-            have_data = true;
-        } else {
-            if (std::fseek(f, static_cast<long>(csz), SEEK_CUR) != 0)
-                break;
-        }
-        if (csz & 1u)
-            std::fseek(f, 1, SEEK_CUR);
-    }
-    std::fclose(f);
-    return ok && have_fmt && have_data;
-}
-
-class MusicPlayer {
-    using XAudio2CreateFn = HRESULT(WINAPI*)(IXAudio2**, UINT32, XAUDIO2_PROCESSOR);
-
-    struct LoadReq {
-        uint64_t gen = 0;
-        std::wstring intro_path;
-        std::wstring loop_path;
-        bool should_loop = true;
-    };
-
-    std::mutex mtx_;
-    std::mutex req_mtx_;
-    HANDLE req_ev_ = nullptr;
-    HANDLE loader_thread_ = nullptr;
-    bool stop_loader_ = false;
-    bool has_req_ = false;
-    LoadReq pending_req_{};
-    std::atomic<uint64_t> latest_gen_{0};
-
-    HMODULE dll_ = nullptr;
-    IXAudio2* xa_ = nullptr;
-    IXAudio2MasteringVoice* master_ = nullptr;
-    IXAudio2SourceVoice* voice_ = nullptr;
-    WavData intro_{};
-    WavData loop_{};
-    bool has_intro_ = false;
-    bool has_loop_ = false;
-    bool pending_loop_switch_ = false;
-    bool should_loop_ = true;
-    bool paused_ = false;
-    float vol_ = 0.55f;
-
-    static DWORD WINAPI loader_proc(LPVOID param)
-    {
-        static_cast<MusicPlayer*>(param)->loader_loop();
-        return 0;
-    }
-
-    void loader_loop()
-    {
-        for (;;) {
-            WaitForSingleObject(req_ev_, INFINITE);
-            for (;;) {
-                LoadReq req{};
-                {
-                    std::unique_lock lk(req_mtx_);
-                    if (stop_loader_)
-                        return;
-                    if (!has_req_)
-                        break;
-                    req = std::move(pending_req_);
-                    has_req_ = false;
-                }
-                if (req.gen != latest_gen_.load(std::memory_order_acquire))
-                    continue;
-                // Disk I/O runs completely off the game tick thread with zero locks held
-                WavData in_w{}, lp_w{};
-                const bool hi = !req.intro_path.empty() && load_wav_file(req.intro_path, in_w);
-                if (req.gen != latest_gen_.load(std::memory_order_acquire))
-                    continue;
-                const bool hl = !req.loop_path.empty() && load_wav_file(req.loop_path, lp_w);
-                if (req.gen != latest_gen_.load(std::memory_order_acquire))
-                    continue;
-                if (!hi && !hl)
-                    continue;
-
-                std::unique_lock lock(mtx_);
-                if (req.gen != latest_gen_.load(std::memory_order_acquire))
-                    continue;
-                stop_voice_locked();
-                if (!ensure_init_locked())
-                    continue;
-                intro_ = std::move(in_w);
-                loop_ = std::move(lp_w);
-                has_intro_ = hi;
-                has_loop_ = hl;
-                should_loop_ = req.should_loop;
-                // Respect any set_paused() / set_volume() calls that arrived while loading
-                const WAVEFORMATEX& first_fmt = hi ? intro_.fmt : loop_.fmt;
-                if (FAILED(xa_->CreateSourceVoice(&voice_, &first_fmt)) || !voice_) {
-                    stop_voice_locked();
-                    continue;
-                }
-                voice_->SetVolume(vol_);
-                if (hi) {
-                    XAUDIO2_BUFFER b{};
-                    b.AudioBytes = static_cast<UINT32>(intro_.pcm.size());
-                    b.pAudioData = intro_.pcm.data();
-                    b.Flags = hl ? 0u : XAUDIO2_END_OF_STREAM;
-                    if (!hl && should_loop_)
-                        b.LoopCount = XAUDIO2_LOOP_INFINITE;
-                    voice_->SubmitSourceBuffer(&b);
-                    if (hl) {
-                        if (same_fmt(intro_.fmt, loop_.fmt)) {
-                            XAUDIO2_BUFFER lb{};
-                            lb.AudioBytes = static_cast<UINT32>(loop_.pcm.size());
-                            lb.pAudioData = loop_.pcm.data();
-                            lb.LoopCount = should_loop_ ? XAUDIO2_LOOP_INFINITE : 0u;
-                            lb.Flags = should_loop_ ? 0u : XAUDIO2_END_OF_STREAM;
-                            voice_->SubmitSourceBuffer(&lb);
-                        } else {
-                            pending_loop_switch_ = true;
-                        }
-                    }
-                } else {
-                    XAUDIO2_BUFFER lb{};
-                    lb.AudioBytes = static_cast<UINT32>(loop_.pcm.size());
-                    lb.pAudioData = loop_.pcm.data();
-                    lb.LoopCount = should_loop_ ? XAUDIO2_LOOP_INFINITE : 0u;
-                    lb.Flags = should_loop_ ? 0u : XAUDIO2_END_OF_STREAM;
-                    voice_->SubmitSourceBuffer(&lb);
-                }
-                if (!paused_)
-                    voice_->Start(0);
-            }
-        }
-    }
-
-    void ensure_loader_started()
-    {
-        std::unique_lock lk(req_mtx_);
-        if (!req_ev_)
-            req_ev_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (!loader_thread_ && req_ev_) {
-            stop_loader_ = false;
-            loader_thread_ = CreateThread(nullptr, 0, &MusicPlayer::loader_proc, this, 0, nullptr);
-        }
-    }
-
-    bool ensure_init_locked()
-    {
-        if (xa_ && master_)
-            return true;
-        if (!dll_) {
-            dll_ = LoadLibraryW(L"xaudio2_9.dll");
-            if (!dll_)
-                dll_ = LoadLibraryW(L"xaudio2_8.dll");
-            if (!dll_)
-                return false;
-        }
-        auto fn = reinterpret_cast<XAudio2CreateFn>(GetProcAddress(dll_, "XAudio2Create"));
-        if (!fn)
-            return false;
-        if (FAILED(fn(&xa_, 0, XAUDIO2_DEFAULT_PROCESSOR)) || !xa_)
-            return false;
-        if (FAILED(xa_->CreateMasteringVoice(&master_)) || !master_) {
-            xa_->Release();
-            xa_ = nullptr;
-            return false;
-        }
-        return true;
-    }
-
-    void stop_voice_locked()
-    {
-        if (voice_) {
-            voice_->Stop(0);
-            voice_->FlushSourceBuffers();
-            voice_->DestroyVoice();
-            voice_ = nullptr;
-        }
-        intro_ = {};
-        loop_ = {};
-        has_intro_ = false;
-        has_loop_ = false;
-        pending_loop_switch_ = false;
-    }
-
-    static bool same_fmt(const WAVEFORMATEX& a, const WAVEFORMATEX& b)
-    {
-        return a.wFormatTag == b.wFormatTag && a.nChannels == b.nChannels &&
-               a.nSamplesPerSec == b.nSamplesPerSec && a.wBitsPerSample == b.wBitsPerSample;
-    }
-
-public:
-    bool available()
-    {
-        std::unique_lock lock(mtx_);
-        const bool ok = ensure_init_locked();
-        lock.unlock();
-        if (ok)
-            ensure_loader_started();
-        return ok;
-    }
-
-    bool play(const std::wstring& intro_path, const std::wstring& loop_path, bool should_loop, float vol, bool start_paused)
-    {
-        if (intro_path.empty() && loop_path.empty())
-            return false;
-        ensure_loader_started();
-        const uint64_t gen = latest_gen_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
-        {
-            std::unique_lock lock(mtx_);
-            if (!ensure_init_locked())
-                return false;
-            if (voice_)
-                voice_->Stop(0);
-            paused_ = start_paused;
-            vol_ = std::fmax(0.0f, std::fmin(2.5f, vol));
-        }
-        {
-            std::unique_lock lk(req_mtx_);
-            pending_req_ = {gen, intro_path, loop_path, should_loop};
-            has_req_ = true;
-        }
-        if (req_ev_)
-            SetEvent(req_ev_);
-        return true;
-    }
-
-    void stop()
-    {
-        latest_gen_.fetch_add(1u, std::memory_order_acq_rel);
-        std::unique_lock lock(mtx_);
-        stop_voice_locked();
-        paused_ = false;
-    }
-
-    void set_volume(float vol)
-    {
-        std::unique_lock lock(mtx_);
-        vol_ = std::fmax(0.0f, std::fmin(2.5f, vol));
-        if (voice_)
-            voice_->SetVolume(vol_);
-    }
-
-    void set_paused(bool p)
-    {
-        std::unique_lock lock(mtx_);
-        if (paused_ == p)
-            return;
-        paused_ = p;
-        if (!voice_)
-            return;
-        if (p)
-            voice_->Stop(0);
-        else
-            voice_->Start(0);
-    }
-
-    void tick()
-    {
-        std::unique_lock lock(mtx_);
-        if (!voice_ || !pending_loop_switch_ || paused_)
-            return;
-        XAUDIO2_VOICE_STATE st{};
-        voice_->GetState(&st, XAUDIO2_VOICE_NOSAMPLESPLAYED);
-        if (st.BuffersQueued == 0) {
-            pending_loop_switch_ = false;
-            voice_->Stop(0);
-            voice_->DestroyVoice();
-            voice_ = nullptr;
-            if (has_loop_ && SUCCEEDED(xa_->CreateSourceVoice(&voice_, &loop_.fmt)) && voice_) {
-                voice_->SetVolume(vol_);
-                XAUDIO2_BUFFER lb{};
-                lb.AudioBytes = static_cast<UINT32>(loop_.pcm.size());
-                lb.pAudioData = loop_.pcm.data();
-                lb.LoopCount = should_loop_ ? XAUDIO2_LOOP_INFINITE : 0u;
-                lb.Flags = should_loop_ ? 0u : XAUDIO2_END_OF_STREAM;
-                voice_->SubmitSourceBuffer(&lb);
-                if (!paused_)
-                    voice_->Start(0);
-            }
-        }
-    }
-
-    void shutdown()
-    {
-        latest_gen_.fetch_add(1u, std::memory_order_acq_rel);
-        {
-            std::unique_lock lk(req_mtx_);
-            stop_loader_ = true;
-            has_req_ = false;
-        }
-        if (req_ev_)
-            SetEvent(req_ev_);
-        if (loader_thread_) {
-            WaitForSingleObject(loader_thread_, 1000);
-            CloseHandle(loader_thread_);
-            loader_thread_ = nullptr;
-        }
-        if (req_ev_) {
-            CloseHandle(req_ev_);
-            req_ev_ = nullptr;
-        }
-        std::unique_lock lock(mtx_);
-        stop_voice_locked();
-        if (master_) {
-            master_->DestroyVoice();
-            master_ = nullptr;
-        }
-        if (xa_) {
-            xa_->Release();
-            xa_ = nullptr;
-        }
-        if (dll_) {
-            FreeLibrary(dll_);
-            dll_ = nullptr;
-        }
-    }
-};
-
-MusicPlayer g_music;
+// ---- music: played by the host side (src/music.rs) ----
 
 Plugin g;
 
+struct Music {
+    bool play(const std::wstring& intro, const std::wstring& loop, bool repeat, float vol, bool paused)
+    {
+        return g.host->music_play(narrow(intro).c_str(), narrow(loop).c_str(), repeat, vol, paused);
+    }
+    void stop() { g.host->music_stop(); }
+    void set_volume(float vol) { g.host->music_volume(vol); }
+    void set_paused(bool p) { g.host->music_paused(p); }
+};
+Music g_music;
+
+// Runs body() under the host's fault guard, or fail() if it touched memory that is not there.
+// A fault leaves body() without unwinding, so it must own nothing that needs a destructor.
+template <class R, class Body, class Fail>
+__attribute__((noinline)) R guarded(Body body, Fail fail)
+{
+    if constexpr (std::is_void_v<R>) {
+        if (!g.host->guard([](uintptr_t arg) { (*reinterpret_cast<Body*>(arg))(); }, reinterpret_cast<uintptr_t>(&body)))
+            fail();
+    } else {
+        struct Call {
+            Body* body;
+            R result;
+        } call{&body, {}};
+        const auto run = [](uintptr_t arg) {
+            auto* c = reinterpret_cast<Call*>(arg);
+            c->result = (*c->body)();
+        };
+        return g.host->guard(run, reinterpret_cast<uintptr_t>(&call)) ? call.result : fail();
+    }
+}
+
 double now_s()
 {
-    static LARGE_INTEGER freq = [] {
-        LARGE_INTEGER f;
-        QueryPerformanceFrequency(&f);
-        return f;
-    }();
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return static_cast<double>(c.QuadPart) / static_cast<double>(freq.QuadPart);
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 double anim_now_s()
@@ -669,7 +330,7 @@ void update_effective_pause(uint32_t reason_bits = 0)
 
 uint32_t seh_read_engine_pause(uint64_t base, bool timer_ok, bool aud_ok)
 {
-    __try {
+    return guarded<uint32_t>([&]() -> uint32_t {
         uint32_t bits = 0;
         if (timer_ok) {
             if (*reinterpret_cast<const volatile uint8_t*>(base + kPauseTimerFlagRva) != 0)
@@ -691,9 +352,9 @@ uint32_t seh_read_engine_pause(uint64_t base, bool timer_ok, bool aud_ok)
             }
         }
         return bits;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }, [&]() -> uint32_t {
         return 0;
-    }
+    });
 }
 
 void poll_engine_pause()
@@ -708,15 +369,12 @@ void poll_engine_pause()
     }
 }
 
-DWORD WINAPI pause_thread_proc(LPVOID)
+void pause_thread_proc()
 {
     while (!g.pause_stop.load(std::memory_order_acquire)) {
         poll_engine_pause();
-        if (!g.paused.load(std::memory_order_acquire))
-            g_music.tick();
-        Sleep(8);
+        std::this_thread::sleep_for(std::chrono::milliseconds(8));
     }
-    return 0;
 }
 
 bool resolve_script_wav(const std::string& rel, std::wstring& out)
@@ -725,11 +383,7 @@ bool resolve_script_wav(const std::string& rel, std::wstring& out)
     if (rel.empty() || rel.find("..") != std::string::npos || rel[0] == '/' || rel[0] == '\\' ||
         rel.find(':') != std::string::npos)
         return false;
-    std::wstring w(rel.begin(), rel.end());
-    for (wchar_t& c : w)
-        if (c == L'/')
-            c = L'\\';
-    out = g.scripts_dir + w;
+    out = g.scripts_dir + std::wstring(rel.begin(), rel.end());
     return true;
 }
 
@@ -740,7 +394,8 @@ void plog(vise_log_level_t lvl, const char* fmt, ...)
     va_start(ap, fmt);
     std::vsnprintf(line, sizeof(line), fmt, ap);
     va_end(ap);
-    g.host.log(lvl, line);
+    if (g.host)
+        g.host->log(lvl, line, std::strlen(line));
 }
 
 // ---- guarded game memory access (no C++ objects in these functions: SEH) -------------------------
@@ -771,34 +426,34 @@ uint64_t rec_holder_sig(uint64_t frame_desc_sig, uint64_t skel_data_sig)
 
 void* seh_handle_to_entity(HandleToEntityFn* fn, const uint8_t handle[16])
 {
-    __try {
+    return guarded<void*>([&]() -> void* {
         return fn ? fn(handle) : nullptr;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }, [&]() -> void* {
         return nullptr;
-    }
+    });
 }
 
 void* seh_ped_skeleton(PedSkeletonFn* fn, void* ped)
 {
-    __try {
+    return guarded<void*>([&]() -> void* {
         return (fn && is_valid_ptr(ped)) ? fn(ped) : nullptr;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }, [&]() -> void* {
         return nullptr;
-    }
+    });
 }
 
 int seh_bone_index(BoneIndexFn* fn, void* ped, uint32_t tag)
 {
-    __try {
+    return guarded<int>([&]() -> int {
         return (fn && is_valid_ptr(ped)) ? fn(ped, tag) : -1;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }, [&]() -> int {
         return -1;
-    }
+    });
 }
 
 bool seh_entity_to_handle(EntityToHandleFn* fn, void* ped, uint8_t out_handle[16])
 {
-    __try {
+    return guarded<bool>([&]() -> bool {
         std::memset(out_handle, 0, 16);
         if (!fn || !is_valid_ptr(ped))
             return false;
@@ -807,9 +462,9 @@ bool seh_entity_to_handle(EntityToHandleFn* fn, void* ped, uint8_t out_handle[16
         std::memcpy(&lo, out_handle, 8);
         std::memcpy(&hi, out_handle + 8, 8);
         return lo != 0 || hi != 0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }, [&]() -> bool {
         return false;
-    }
+    });
 }
 
 struct alignas(16) GridHit {
@@ -822,7 +477,7 @@ static_assert(sizeof(GridHit) == 16, "GridHit must be 16 bytes");
 int seh_query_ped_grid(uint64_t base, QueryPedGridFn* query_fn, float cx, float cy, float cz, float radius,
                        void** out_peds, float* out_d2, int max_peds)
 {
-    __try {
+    return guarded<int>([&]() -> int {
         if (!query_fn || max_peds <= 0)
             return 0;
         void* grid = *reinterpret_cast<void* const*>(base + kPedSpatialGridPtrRva);
@@ -849,14 +504,14 @@ int seh_query_ped_grid(uint64_t base, QueryPedGridFn* query_fn, float cx, float 
             ++count;
         }
         return count;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }, [&]() -> int {
         return 0;
-    }
+    });
 }
 
 int seh_scan_entity_ped_pool(uint64_t base, void* player_ped, void** out_peds, int max_peds)
 {
-    __try {
+    return guarded<int>([&]() -> int {
         if (!is_valid_ptr(player_ped) || max_peds <= 0)
             return 0;
         const uint32_t player_id = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(player_ped) + 0x9C);
@@ -891,14 +546,14 @@ int seh_scan_entity_ped_pool(uint64_t base, void* player_ped, void** out_peds, i
             out_peds[count++] = const_cast<uint8_t*>(ped);
         }
         return count;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }, [&]() -> int {
         return 0;
-    }
+    });
 }
 
 bool seh_fast_pose_extract(const void* job, void** out_state, float** out_frame, uint8_t** out_records, int* out_fast_n)
 {
-    __try {
+    return guarded<bool>([&]() -> bool {
         const auto* j = static_cast<const uint8_t*>(job);
         if (!is_valid_ptr(j))
             return false;
@@ -915,14 +570,14 @@ bool seh_fast_pose_extract(const void* job, void** out_state, float** out_frame,
         *out_records = records;
         *out_fast_n = fast_n;
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }, [&]() -> bool {
         return false;
-    }
+    });
 }
 
 int seh_bone_count(const uint8_t* state)
 {
-    __try {
+    return guarded<int>([&]() -> int {
         if (!is_valid_ptr(state))
             return -1;
         const uint32_t groups = *reinterpret_cast<const uint32_t*>(state + 0x14);
@@ -936,15 +591,15 @@ int seh_bone_count(const uint8_t* state)
             n += *reinterpret_cast<const uint16_t*>(grp + 0x6C);
         }
         return n;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }, [&]() -> int {
         return -2;
-    }
+    });
 }
 
 // Reads eval_pose's slot table (*state + posed*0x60 + 0x30) so we never touch unposed LOD bones.
 bool seh_bone_posed_mask(const uint8_t* state, int n, uint8_t* out_mask)
 {
-    __try {
+    return guarded<bool>([&]() -> bool {
         if (!is_valid_ptr(state) || n <= 0)
             return false;
         const uint8_t* base = *reinterpret_cast<uint8_t* const*>(state);
@@ -957,15 +612,15 @@ bool seh_bone_posed_mask(const uint8_t* state, int n, uint8_t* out_mask)
         for (int b = 0; b < n; ++b)
             out_mask[b] = (slots[b] != -1) ? 1u : 0u;
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }, [&]() -> bool {
         return false;
-    }
+    });
 }
 
 // bind pose: per bone, rotation (float4) at +0x00 and position at +0x10 of a 0x50-byte record
 bool seh_read_bind(const uint8_t* state, int n, float* rot4, float* pos3, float* scl4, int* parent, ParentOfFn* parent_of)
 {
-    __try {
+    return guarded<bool>([&]() -> bool {
         const uint32_t groups = *reinterpret_cast<const uint32_t*>(state + 0x14);
         int b = 0;
         for (uint32_t gi = 0; gi < groups; ++gi) {
@@ -987,29 +642,29 @@ bool seh_read_bind(const uint8_t* state, int n, float* rot4, float* pos3, float*
         for (int i = 0; i < n; ++i)
             parent[i] = parent_of(const_cast<uint8_t*>(state), i);
         return b == n;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }, [&]() -> bool {
         return false;
-    }
+    });
 }
 
 // u16 rotation / position channel indices of the bones; returns false on a fault
 bool seh_read_records(const uint8_t* records, int n, const int* bones, int count, int which, int* out)
 {
-    __try {
+    return guarded<bool>([&]() -> bool {
         for (int i = 0; i < count; ++i) {
             const int b = bones[i];
             out[i] = (b >= 0 && b < n) ? *reinterpret_cast<const uint16_t*>(records + 12 * b + which) : 0xFFFF;
         }
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }, [&]() -> bool {
         return false;
-    }
+    });
 }
 
 // how many bones of the skeleton read each of `idx` (channel offset `which`: 0 = pos, 2 = rot)
 bool seh_count_channel_readers(const uint8_t* records, int n, int which, const int* idx, int count, int* readers)
 {
-    __try {
+    return guarded<bool>([&]() -> bool {
         for (int i = 0; i < count; ++i)
             readers[i] = 0;
         for (int b = 0; b < n; ++b) {
@@ -1019,14 +674,14 @@ bool seh_count_channel_readers(const uint8_t* records, int n, int which, const i
                     ++readers[i];
         }
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }, [&]() -> bool {
         return false;
-    }
+    });
 }
 
 bool seh_read_channel(const float* frame, int idx, size_t frame_bytes, const float* bind, float* out, int n)
 {
-    __try {
+    return guarded<bool>([&]() -> bool {
         if (!is_valid_frame_ptr(frame) || idx < 0 || (idx & 3) != 0 || idx >= 0x7FFC)
             return false;
         if (frame_bytes > 0 && (static_cast<size_t>(idx) + 4u) * 4u > frame_bytes)
@@ -1039,16 +694,16 @@ bool seh_read_channel(const float* frame, int idx, size_t frame_bytes, const flo
         for (int k = 0; k < n; ++k)
             out[k] = src[k];
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }, [&]() -> bool {
         return false;
-    }
+    });
 }
 
 bool seh_job_extract(const void* job, uint64_t base, PassKind pass, void** out_state, float** out_frame,
                      uint8_t** out_records, int* out_rec_count, size_t* out_frame_bytes,
                      bool* out_d2_4, bool* out_sig_miss, void** out_solver = nullptr)
 {
-    __try {
+    return guarded<bool>([&]() -> bool {
         if (out_d2_4)
             *out_d2_4 = false;
         if (out_sig_miss)
@@ -1122,14 +777,14 @@ bool seh_job_extract(const void* job, uint64_t base, PassKind pass, void** out_s
         *out_rec_count = rec_count;
         *out_frame_bytes = frame_bytes;
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }, [&]() -> bool {
         return false;
-    }
+    });
 }
 
 bool seh_solver_reset_begin(void* solver, bool* out_had_bit)
 {
-    __try {
+    return guarded<bool>([&]() -> bool {
         if (out_had_bit)
             *out_had_bit = false;
         auto* s = static_cast<uint8_t*>(solver);
@@ -1145,41 +800,41 @@ bool seh_solver_reset_begin(void* solver, bool* out_had_bit)
             *out_had_bit = (cur & 0x10u) != 0;
         s[0x207] = static_cast<uint8_t>(cur | 0x10u);
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }, [&]() -> bool {
         return false;
-    }
+    });
 }
 
 void seh_solver_reset_end(void* solver, bool had_bit)
 {
     if (had_bit)
         return;
-    __try {
+    return guarded<void>([&]() -> void {
         auto* s = static_cast<uint8_t*>(solver);
         if (is_valid_ptr(s))
             s[0x207] = static_cast<uint8_t>(s[0x207] & ~0x10u);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
+    }, [&]() -> void {
+    });
 }
 
 bool seh_read_raw16(const float* frame, int idx, size_t frame_bytes, uint32_t out[4])
 {
-    __try {
+    return guarded<bool>([&]() -> bool {
         if (!is_valid_frame_ptr(frame) || idx < 0 || (idx & 3) != 0 || idx >= 0x7FFC)
             return false;
         if (frame_bytes > 0 && (static_cast<size_t>(idx) + 4u) * 4u > frame_bytes)
             return false;
         std::memcpy(out, frame + idx, 16);
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }, [&]() -> bool {
         return false;
-    }
+    });
 }
 
 bool seh_blend_channel(float* frame, int idx, size_t frame_bytes, const float* bind, const float* ours, float w, int n,
                        uint32_t* out_written_bits = nullptr)
 {
-    __try {
+    return guarded<bool>([&]() -> bool {
         if (!is_valid_frame_ptr(frame) || idx < 0 || (idx & 3) != 0 || idx >= 0x7FFC)
             return false;
         if (frame_bytes > 0 && (static_cast<size_t>(idx) + 4u) * 4u > frame_bytes)
@@ -1216,9 +871,9 @@ bool seh_blend_channel(float* frame, int idx, size_t frame_bytes, const float* b
         if (out_written_bits)
             std::memcpy(out_written_bits, ch, 16);
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }, [&]() -> bool {
         return false;
-    }
+    });
 }
 
 // ---- pose thread ---------------------------------------------------------------------------------
@@ -2053,7 +1708,7 @@ void apply_job_frame(void* job, PassKind pass, void** out_reset_solver = nullptr
     }
 }
 
-uintptr_t on_eval_pose(void* state, float* frame, uint8_t* records, uintptr_t defaults)
+uintptr_t TITLE_ABI on_eval_pose(void* state, float* frame, uint8_t* records, uintptr_t defaults)
 {
     poll_engine_pause();
     const int hi = g.slot_hi.load(std::memory_order_acquire);
@@ -2070,7 +1725,7 @@ uintptr_t on_eval_pose(void* state, float* frame, uint8_t* records, uintptr_t de
     return g.original(state, frame, records, defaults);
 }
 
-uint8_t on_fast_pose_job(void* job)
+uint8_t TITLE_ABI on_fast_pose_job(void* job)
 {
     poll_engine_pause();
     const int hi = g.slot_hi.load(std::memory_order_acquire);
@@ -2134,7 +1789,7 @@ void clean_arm_helpers_after_cloth(void* job)
     }
 }
 
-uint8_t on_cloth_job(void* job)
+uint8_t TITLE_ABI on_cloth_job(void* job)
 {
     void* reset_solver = nullptr;
     apply_job_frame(job, kPassCloth, &reset_solver);
@@ -2154,7 +1809,7 @@ uint8_t on_cloth_job(void* job)
     return ret;
 }
 
-uint8_t on_expr_job(void* job)
+uint8_t TITLE_ABI on_expr_job(void* job)
 {
     // 0x0435EC20 is crmtMotionTree::Evaluate: it builds `frame` from scratch (overwriting anything
     // written beforehand). Run our pose + arm-helper reset IMMEDIATELY AFTER it finishes so cloth,
@@ -2162,41 +1817,6 @@ uint8_t on_expr_job(void* job)
     const uint8_t ret = g.expr_original(job);
     apply_job_frame(job, kPassExpr);
     return ret;
-}
-
-// ---- mouse wheel hook (active only while the emote wheel is open) ------------------------------
-
-LRESULT CALLBACK low_level_mouse_proc(int code, WPARAM wParam, LPARAM lParam)
-{
-    if (code >= 0 && wParam == WM_MOUSEWHEEL && g.wheel_open.load(std::memory_order_relaxed)) {
-        DWORD fg_pid = 0;
-        const HWND fg = GetForegroundWindow();
-        if (fg)
-            GetWindowThreadProcessId(fg, &fg_pid);
-        if (fg_pid == g.self_pid) {
-            const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
-            const int16_t delta = static_cast<int16_t>(HIWORD(ms->mouseData));
-            if (delta != 0) {
-                g.wheel_accum.fetch_add(delta, std::memory_order_acq_rel);
-                return 1; // consume so scrolling emote pages does not switch weapons
-            }
-        }
-    }
-    return CallNextHookEx(nullptr, code, wParam, lParam);
-}
-
-DWORD WINAPI wheel_thread_proc(LPVOID)
-{
-    const HHOOK hhk = SetWindowsHookExW(WH_MOUSE_LL, &low_level_mouse_proc, nullptr, 0);
-    if (!hhk)
-        return 0;
-    MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-    UnhookWindowsHookEx(hhk);
-    return 0;
 }
 
 // ---- script tick ---------------------------------------------------------------------------------
@@ -2233,7 +1853,7 @@ std::string hex_of(const uint8_t handle[16])
 // tells the Luau mod what happened (script tick thread: delivered at once)
 void status(const std::string& json)
 {
-    g.host.emit_event("vi_emotes:pose_status", json, VISE_EVENT_EMIT_EXCLUDE_SELF);
+    g.host->status(json.data(), json.size());
 }
 
 void retire(Active* a)
@@ -2485,9 +2105,8 @@ void stop_slot(Slot& sl)
     }
 }
 
-void VISE_CALL on_event(void*, vise_str_view_t, vise_str_view_t payload)
+void on_event(std::string_view json)
 {
-    const std::string_view json(payload.data ? payload.data : "", payload.len);
     const std::string cmd = json_str(json, "cmd");
     if (cmd == "hello") {
         status(R"({"cmd":"ready","version":"1.0.15","music":"1"})");
@@ -2607,12 +2226,8 @@ void VISE_CALL on_event(void*, vise_str_view_t, vise_str_view_t payload)
         }
         return;
     }
-    if (cmd == "wheel") {
-        const bool open = json_str(json, "open") == "1";
-        g.wheel_open.store(open, std::memory_order_release);
-        g.wheel_accum.store(0, std::memory_order_relaxed);
-        return;
-    }
+    if (cmd == "wheel")
+        return; // the host side reads the mouse wheel
     if (cmd == "rate") {
         const std::string hex = json_str(json, "ped");
         const std::string rs = json_str(json, "rate");
@@ -2768,7 +2383,7 @@ void tick_slot(Slot& sl, int index, bool& logged)
     }
 }
 
-void VISE_CALL on_tick(void*, double dt)
+void on_tick(double dt)
 {
     poll_engine_pause();
     const double rdt = g.last_resume_dt.exchange(-1.0, std::memory_order_acq_rel);
@@ -2783,17 +2398,6 @@ void VISE_CALL on_tick(void*, double dt)
             plog(VISE_LOG_INFO, "vi-emotes-pose: paused (flags=0x%X)",
                  g.last_pause_flags.load(std::memory_order_relaxed));
         status(eff_p ? R"({"cmd":"paused","value":"1"})" : R"({"cmd":"paused","value":"0"})");
-    }
-    g_music.tick();
-    if (!g.wheel_open.load(std::memory_order_relaxed)) {
-        g.wheel_accum.store(0, std::memory_order_relaxed);
-    } else {
-        const int cur = g.wheel_accum.load(std::memory_order_acquire);
-        const int notches = cur / WHEEL_DELTA;
-        if (notches != 0) {
-            g.wheel_accum.fetch_sub(notches * WHEEL_DELTA, std::memory_order_acq_rel);
-            status(std::string(R"({"cmd":"wheel","delta":")") + std::to_string(notches) + R"("})");
-        }
     }
     g.log_t += dt;
     bool logged = false;
@@ -2820,31 +2424,15 @@ bool check_fn(const GameFn& f, const char* name)
 
 } // namespace
 
-VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
+extern "C" bool vie_init(const VieHost* host)
 {
-    const vise::Host api(host);
-    if (const auto st = api.check(); st != VISE_OK)
-        return st;
-    if (g.host)
-        return VISE_ERR_ALREADY_REGISTERED;
-    if (const auto st = vise::fill_info(info, "vi-emotes-pose", "1.0.7", "VI Emotes"); st != VISE_OK)
-        return st;
-    g.host = api;
-    g.self_pid = GetCurrentProcessId();
-    if (!api.has_hooks()) {
-        api.log(VISE_LOG_INFO, "vi-emotes-pose: this host has no function hooks; nothing to do");
-        return VISE_OK;
-    }
-    vise_target_image_info_v1 img{};
-    img.size = sizeof(img);
-    if (api.target_image(&img) != VISE_OK || !img.base_address) {
-        api.log(VISE_LOG_WARN, "vi-emotes-pose: no game image");
-        return VISE_OK;
-    }
-    g.base = img.base_address;
+    if (g.host || !host || !host->base)
+        return false;
+    g.host = host;
+    g.base = host->base;
     if (!check_fn(kHandleToEntity, "handle_to_entity") || !check_fn(kPedSkeleton, "ped_skeleton_of") ||
         !check_fn(kBoneIndex, "bone_index") || !check_fn(kParentOf, "parent_of"))
-        return VISE_OK;
+        return false;
     g.handle_to_entity = reinterpret_cast<HandleToEntityFn*>(g.base + kHandleToEntity.rva);
     g.ped_skeleton = reinterpret_cast<PedSkeletonFn*>(g.base + kPedSkeleton.rva);
     g.bone_index = reinterpret_cast<BoneIndexFn*>(g.base + kBoneIndex.rva);
@@ -2855,92 +2443,59 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
             g.query_ped_grid = reinterpret_cast<QueryPedGridFn*>(g.base + kQueryPedGrid.rva);
             g.ped_grid_ready = true;
         }
-        if (check_fn(kGetNearbyPedsBody, "entity_pools")) {
-            g.ped_pool_ready = true;
-        }
+        g.ped_pool_ready = check_fn(kGetNearbyPedsBody, "entity_pools");
     }
-    if (check_fn(kPauseTimerFn, "pause_timer") && check_fn(kPauseUserFn, "pause_user") &&
-        check_fn(kPauseSysFn, "pause_sys")) {
-        g.pause_flags_ready = true;
-    }
-    if (check_fn(kAudioEngineFn, "audio_engine")) {
-        g.audio_pause_ready = true;
-    }
+    g.pause_flags_ready = check_fn(kPauseTimerFn, "pause_timer") && check_fn(kPauseUserFn, "pause_user") &&
+                          check_fn(kPauseSysFn, "pause_sys");
+    g.audio_pause_ready = check_fn(kAudioEngineFn, "audio_engine");
 
-    // <game>/plugins/vi-emotes-pose.asi -> <game>/scripts/vi_emotes/poses/ (and fortnite/poses/)
-    HMODULE self = nullptr;
-    wchar_t path[MAX_PATH]{};
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       reinterpret_cast<LPCWSTR>(&on_tick), &self);
-    GetModuleFileNameW(self, path, MAX_PATH);
-    std::wstring dir(path);
-    for (int up = 0; up < 2; ++up)
-        dir = dir.substr(0, dir.find_last_of(L"\\/"));
-    g.scripts_dir = dir + L"\\scripts\\";
-    g.poses_dirs = {dir + L"\\scripts\\vi_emotes\\poses\\", dir + L"\\scripts\\vi_emotes\\fortnite\\poses\\"};
-    const bool audio_ok = g_music.available();
+    g.scripts_dir = widen(host->scripts_dir) + L"/";
+    g.poses_dirs = {g.scripts_dir + L"vi_emotes/poses/"};
 
-    const auto st = api.register_hook(kEvalPoseRva, &on_eval_pose, &g.original, &g.hook, kEvalPoseStart);
-    if (st != VISE_OK) {
-        plog(VISE_LOG_WARN, "vi-emotes-pose: could not hook the pose pass (status %d)", static_cast<int>(st));
-        return VISE_OK;
-    }
-    bool fast_ok = false;
-    bool cloth_ok = false;
-    bool expr_ok = false;
-    if (check_fn(kEnqueuePose, "enqueue_pose")) {
-        const auto fst = api.register_hook(kFastPoseJobRva, &on_fast_pose_job, &g.fast_pose_original, &g.fast_pose_hook, kFastPoseJobStart);
-        fast_ok = (fst == VISE_OK);
-        if (!fast_ok)
-            plog(VISE_LOG_WARN, "vi-emotes-pose: could not hook the fast pose pass (status %d)", static_cast<int>(fst));
-        const auto cst = api.register_hook(kClothJobRva, &on_cloth_job, &g.cloth_original, &g.cloth_hook, kClothJobStart);
-        cloth_ok = (cst == VISE_OK);
-        if (!cloth_ok)
-            plog(VISE_LOG_WARN, "vi-emotes-pose: could not hook the cloth pass (status %d)", static_cast<int>(cst));
-        const auto est = api.register_hook(kExprJobRva, &on_expr_job, &g.expr_original, &g.expr_hook, kExprJobStart);
-        expr_ok = (est == VISE_OK);
-        if (!expr_ok)
-            plog(VISE_LOG_WARN, "vi-emotes-pose: could not hook the expressions pass (status %d)", static_cast<int>(est));
-    }
-    g.wheel_thread = CreateThread(nullptr, 0, &wheel_thread_proc, nullptr, 0, &g.wheel_tid);
-    if (g.pause_flags_ready || g.audio_pause_ready) {
-        g.pause_stop.store(false, std::memory_order_release);
-        g.pause_thread = CreateThread(nullptr, 0, &pause_thread_proc, nullptr, 0, nullptr);
-    }
-    api.register_tick(&on_tick, nullptr, &g.tick);
-    api.subscribe_event("vi_emotes:pose", &on_event, nullptr, &g.sub);
-    plog(VISE_LOG_INFO, "vi-emotes-pose: ready (pose pass hooked%s%s%s%s%s%s%s%s)",
-         fast_ok ? ", fast pose hooked" : "", expr_ok ? ", expr pass hooked" : "",
-         cloth_ok ? ", cloth pass hooked" : "", g.ped_grid_ready ? ", ped grid ready" : "",
-         g.ped_pool_ready ? ", ped pool ready" : "", g.wheel_thread ? ", mouse wheel ready" : "",
-         audio_ok ? ", xaudio2 music ready" : "", g.pause_thread ? ", pause watcher ready" : "");
-    return VISE_OK;
+    const auto hook = [&](uint64_t rva, const uint8_t* start, size_t len, auto* detour, auto** original, const char* name) {
+        uintptr_t tramp = 0;
+        const bool ok = std::memcmp(reinterpret_cast<const void*>(g.base + rva), start, len) == 0 &&
+                        host->detour(g.base + rva, reinterpret_cast<uintptr_t>(detour), reinterpret_cast<uintptr_t*>(original)) &&
+                        (tramp = reinterpret_cast<uintptr_t>(*original)) != 0;
+        if (!ok)
+            plog(VISE_LOG_WARN, "vi-emotes-pose: could not hook the %s pass (is another mod using it?)", name);
+        return ok;
+    };
+    if (!check_fn(kEnqueuePose, "enqueue_pose"))
+        return false;
+    if (!hook(kEvalPoseRva, kEvalPoseStart, sizeof(kEvalPoseStart), &on_eval_pose, &g.original, "pose"))
+        return false;
+    const bool fast_ok = hook(kFastPoseJobRva, kFastPoseJobStart, sizeof(kFastPoseJobStart), &on_fast_pose_job, &g.fast_pose_original, "fast pose");
+    const bool cloth_ok = hook(kClothJobRva, kClothJobStart, sizeof(kClothJobStart), &on_cloth_job, &g.cloth_original, "cloth");
+    const bool expr_ok = hook(kExprJobRva, kExprJobStart, sizeof(kExprJobStart), &on_expr_job, &g.expr_original, "expressions");
+    if (g.pause_flags_ready || g.audio_pause_ready)
+        g.pause_thread = std::thread(&pause_thread_proc);
+    plog(VISE_LOG_INFO, "vi-emotes-pose: ready (pose pass hooked%s%s%s%s)", fast_ok ? ", fast pose hooked" : "",
+         expr_ok ? ", expr pass hooked" : "", cloth_ok ? ", cloth pass hooked" : "",
+         g.pause_thread.joinable() ? ", pause watcher ready" : "");
+    return true;
 }
 
-VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
+extern "C" void vie_event(const char* json, size_t len)
 {
-    if (g.host.get() != host)
+    if (g.host)
+        on_event(std::string_view(json, len));
+}
+
+extern "C" void vie_tick(double dt)
+{
+    if (g.host)
+        on_tick(dt);
+}
+
+// The hooks stay in place (a pose thread may be inside one), so nothing they read is freed.
+extern "C" void vie_shutdown()
+{
+    if (!g.host)
         return;
     g.pause_stop.store(true, std::memory_order_release);
-    if (g.pause_thread) {
-        WaitForSingleObject(g.pause_thread, 500);
-        CloseHandle(g.pause_thread);
-        g.pause_thread = nullptr;
-    }
-    g.wheel_open.store(false, std::memory_order_release);
-    if (g.wheel_thread) {
-        if (g.wheel_tid)
-            PostThreadMessageW(g.wheel_tid, WM_QUIT, 0, 0);
-        WaitForSingleObject(g.wheel_thread, 500);
-        CloseHandle(g.wheel_thread);
-        g.wheel_thread = nullptr;
-        g.wheel_tid = 0;
-    }
-    // the host removed the hook; a pose thread may still be finishing in it, so nothing is freed
-    g_music.shutdown();
-    for (Slot& sl : g.slots)
-        retire_slot(sl);
-    g.host.unregister_tick(g.tick);
-    g.host.unsubscribe_event(g.sub);
-    g.host.log(VISE_LOG_INFO, "vi-emotes-pose: shutdown");
+    if (g.pause_thread.joinable())
+        g.pause_thread.join();
+    g.slot_hi.store(0, std::memory_order_release);
+    g_music.stop();
 }
