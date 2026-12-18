@@ -31,7 +31,7 @@ echo "Mods folder: $mods"
 mkdir -p "$mods"
 
 echo "Building..."
-(cd pengvin && cargo build --release --locked)
+(cd pengvin && cargo build --release --locked --target-dir target)
 
 # The release archive: a given copy, one in ~/Downloads, one kept from before, or a download.
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/vi-emotes-pengvin
@@ -48,6 +48,7 @@ if [[ -z $zip ]]; then
         mv "$zip.part" "$zip"
     fi
 fi
+[[ -f $zip ]] || { echo "$zip does not exist" >&2; exit 1; }
 echo "$SHA256  $zip" | sha256sum -c --status || { echo "$zip is not VI-Emotes $TAG (checksum differs)" >&2; exit 1; }
 
 # Laid out beside the old copy under a name PengVIn skips, then swapped in.

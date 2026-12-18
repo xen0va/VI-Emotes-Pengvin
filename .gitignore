@@ -28,3 +28,7 @@ __pycache__/
 Thumbs.db
 .vscode/
 .vs/
+
+# PengVIn port
+pengvin/target/
+pengvin/media/
