@@ -1,5 +1,5 @@
 name = "VI Emotes"
-version = "1.2.0"
+version = "1.0.1"
 author = "skicarver522 (port by xen0va)"
 description = "Fortnite-style emote wheel: hold D-pad Left, or T on the keyboard."
 library = "libvi_emotes.so"
