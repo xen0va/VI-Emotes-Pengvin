@@ -2535,8 +2535,13 @@ vise.on_tick(function(dt: number)
         end
     end
 
+    -- PengVIn: radios out in the world also open with D-pad Left. While their menu shows, the
+    -- wheel stays shut and nothing is blocked, or the blocked controls would close the menu.
+    local okr, radio_menu = pcall(vise.pengvin.radio_menu_open)
+    radio_menu = okr and radio_menu == true
+
     if block_grace_t > 0 then
-        if wheel_blocked_vehicle then
+        if wheel_blocked_vehicle or radio_menu then
             block_grace_t = 0
         else
             block_grace_t -= step
@@ -2657,6 +2662,17 @@ vise.on_tick(function(dt: number)
                 wheel_cancelled = false
             end
             hold_t += step
+            if radio_menu then
+                -- PengVIn: this press is the radio's; close without playing anything
+                if not wheel_cancelled then
+                    vise.log(TAG .. "radio menu open: the wheel stays shut for this press")
+                end
+                wheel_cancelled = true
+                if ui.wheel_open then
+                    open_wheel(false)
+                    block_grace_t = 0
+                end
+            end
             if not ui.wheel_open and not wheel_cancelled and hold_t >= HOLD_OPEN_S then
                 open_wheel(true)
                 ui.slot = nil

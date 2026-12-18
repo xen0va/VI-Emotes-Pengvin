@@ -43,6 +43,8 @@ pub trait World: Send + Sync + 'static {
     fn invoke(&self, hash: u64, args: &[u64]) -> Option<[u64; 16]>;
     fn read(&self, address: usize, out: &mut [u8]) -> bool;
     fn play(&self, path: &str) -> bool;
+    /// Whether the title's radio menu is showing, for a car or a radio out in the world.
+    fn radio_menu_open(&self) -> bool;
 }
 
 pub struct Live {
@@ -103,6 +105,9 @@ impl World for Live {
     fn play(&self, path: &str) -> bool {
         let Some(sound) = self.sounds.get(path) else { return false };
         lock(&self.speaker).send(Arc::clone(sound)).is_ok()
+    }
+    fn radio_menu_open(&self) -> bool {
+        self.natives.radio_menu_open()
     }
 }
 
@@ -436,6 +441,12 @@ fn library(
         if w.read(address as usize, &mut out) { lua.create_buffer(out).map(Some) } else { Ok(None) }
     })?)?;
     vise.set("memory", memory)?;
+
+    // PengVIn's own addition for the script.
+    let pengvin = lua.create_table()?;
+    let w = Arc::clone(world);
+    pengvin.set("radio_menu_open", lua.create_function(move |_, ()| Ok(w.available() && w.radio_menu_open()))?)?;
+    vise.set("pengvin", pengvin)?;
 
     let events = lua.create_table()?;
     let r = Arc::clone(registry);

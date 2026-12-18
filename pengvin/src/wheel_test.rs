@@ -21,6 +21,7 @@ struct Title {
     pose: Mutex<Vec<String>>,
     sounds: Mutex<Vec<String>>,
     in_vehicle: Mutex<bool>,
+    radio_menu: Mutex<bool>,
 }
 
 impl World for Title {
@@ -42,6 +43,9 @@ impl World for Title {
     }
     fn available(&self) -> bool {
         true
+    }
+    fn radio_menu_open(&self) -> bool {
+        *self.radio_menu.lock().unwrap()
     }
     fn resolve(&self, name: &str) -> Option<u64> {
         let mut names = self.names.lock().unwrap();
@@ -259,5 +263,41 @@ fn pages_turn_and_wrap_and_a_car_keeps_the_wheel_shut() {
     assert!(!g.shown("wheel_bg"), "T is no longer the key");
     g.key(VK_L, true);
     g.run(20);
+    assert!(g.shown("wheel_bg"));
+}
+
+#[test]
+fn a_radio_out_in_the_world_keeps_d_pad_left() {
+    let mut g = Game::new();
+    let blocked = |g: &Game| g.called("PAD::DISABLE_CONTROL_ACTION").len();
+    // The radio's menu comes up first: the wheel stays shut and no control is blocked.
+    *g.title.radio_menu.lock().unwrap() = true;
+    let before = blocked(&g);
+    g.now.pad.buttons = PAD_DPAD_LEFT;
+    g.run(40);
+    assert!(!g.shown("wheel_bg"));
+    g.now = Snapshot::default();
+    g.run(20);
+    assert_eq!(blocked(&g), before, "nothing that would close the radio menu");
+    assert!(!has(&g.sent(), &["\"cmd\":\"play\""]));
+    // The menu shows up while the wheel is open: the wheel closes and plays nothing.
+    *g.title.radio_menu.lock().unwrap() = false;
+    g.now.pad.buttons = PAD_DPAD_LEFT;
+    g.run(15);
+    assert!(g.shown("wheel_bg"));
+    (g.now.pad.right_x, g.now.pad.right_y) = (1.0, 0.0);
+    g.run(2);
+    *g.title.radio_menu.lock().unwrap() = true;
+    g.run(2);
+    assert!(!g.shown("wheel_bg"));
+    let before = blocked(&g);
+    g.now = Snapshot::default();
+    g.run(20);
+    assert_eq!(blocked(&g), before);
+    assert!(!has(&g.sent(), &["\"cmd\":\"play\""]));
+    // With the menu gone, D-pad Left opens the wheel again.
+    *g.title.radio_menu.lock().unwrap() = false;
+    g.now.pad.buttons = PAD_DPAD_LEFT;
+    g.run(15);
     assert!(g.shown("wheel_bg"));
 }
