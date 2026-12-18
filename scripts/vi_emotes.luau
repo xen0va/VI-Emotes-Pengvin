@@ -51,7 +51,7 @@ local RESCAN_INTERVAL = 1.0   -- seconds between full-area NPC rescans while syn
 
 local DEFAULTS = {
     version = SETTINGS_VERSION,
-    wheel_key = "B",
+    wheel_key = "T",         -- PengVIn: B is the phone on its keyboard layout
     sync_key = "Y",
     pad_button = "DPAD_LEFT",
     pad_page_mode = "BUMPERS", -- "BUMPERS" (L1/R1, default) or "TRIGGERS" (L2/R2)
@@ -186,6 +186,10 @@ end
 
 local rdr_emotes = {}
 for i, e in ipairs(RDR) do
+    -- PengVIn: the prop emote needs VISE to spawn its chair
+    if e.is_experimental then
+        continue
+    end
     local label = tostring(e.label or e.id)
     local id = tostring(e.id)
     table.insert(rdr_emotes, {
@@ -1890,7 +1894,7 @@ local function do_reset()
     ui.walking = false
     ui.playing = nil
     end_sync(true)
-    toast("Reset: emote & NPC sync stopped")
+    toast("Emote stopped and reset")
 end
 
 local function do_sync()
@@ -1984,6 +1988,22 @@ local function do_fallback(h: string, clip: string, reason: string?)
         end
     end
 end
+
+-- PengVIn: the host's settings page
+vise.events.on("pengvin:settings", function(new: any)
+    for k, v in pairs(new) do
+        if DEFAULTS[k] ~= nil and type(v) == type(DEFAULTS[k]) then
+            settings[k] = v
+        end
+    end
+    settings.music_volume = math.clamp(settings.music_volume, 0.25, 2.0)
+    if not settings.music then
+        enqueue({ kind = "music_off" })
+    end
+end)
+vise.events.on("pengvin:reset", function()
+    enqueue({ kind = "reset" })
+end)
 
 local wheel_scroll = 0      -- pending mouse wheel notches from vi-emotes-pose.asi
 
@@ -2253,34 +2273,10 @@ local sync_t = 0.0
 -- Game PAD:: control hashes (verified on build 1.0.2.1 in scripts/lib/ui_kit_game.luau)
 -- so PlayStation DualSense / DualShock and any controller the game reads work natively,
 -- not only XInput pads seen by vise.input.pad_*.
-local GAME_PAD_BTNS: { [string]: { number } } = {
-    DPAD_UP = { 0x911CB09E, 0x0DC15ADD, 0x6319DB71 },
-    DPAD_DOWN = { 0x4403F97F, 0xB1DA5574, 0x05CA7C52 },
-    DPAD_LEFT = { 0xAD7FCC5B, 0x1AF81D9E, 0xA65EBAB4 },
-    DPAD_RIGHT = { 0x65F9EC5B, 0x82A9B758, 0xDEB34313 },
-    A = { 0x43DBF61F, 0x37933367, 0xC7B5340A },
-    B = { 0x308588E6, 0x22A3B800, 0x156F7119 },
-    X = { 0xFBD7B3E6, 0xA4DB0458, 0x6DB8C62F },
-    Y = { 0xD596CFB0, 0x771D6E13, 0x7C0162C0 },
-    LB = { 0xCBD5B26E, 0xE624C062, 0xE885EF16 },
-    RB = { 0x110AD1D2, 0x91E9231C, 0x17BEC168 },
-    LT = { 0x26E9DC00, 0x2B314A1E, 0x51104035 },
-    RT = { 0x8CC9CD42, 0x26E9CD17, 0x6FED71BC },
-    LS = { 0xDB096B85 },
-    RS = { 0x7F8D09B8 },
-}
-
-local GAME_PAD_TRIGGERS: { [string]: { number } } = {
-    LT = { 0xF84FA74F, 0x26E9DC00, 0x2B314A1E, 0x51104035 },
-    RT = { 0x07CE1E61, 0x8CC9CD42, 0x26E9CD17, 0x6FED71BC },
-}
-
-local GAME_PAD_AXES: { [string]: { hashes: { number }, invert: boolean } } = {
-    RX = { hashes = { 0xA6B769E9, 0x3D23549A, 0xA987235F }, invert = false },
-    RY = { hashes = { 0x27A5EBC0, 0xEB4130DF, 0xD2047988 }, invert = true },
-    LX = { hashes = { 0x1F8EEF84, 0xFB56DD5B, 0x4D8FB4C1 }, invert = false },
-    LY = { hashes = { 0x5418D8AB, 0x091178D0, 0xFDA83190 }, invert = true },
-}
+-- PengVIn: empty, because its keyboard layer presses these controls too and the host reads every pad.
+local GAME_PAD_BTNS: { [string]: { number } } = {}
+local GAME_PAD_TRIGGERS: { [string]: { number } } = {}
+local GAME_PAD_AXES: { [string]: { hashes: { number }, invert: boolean } } = {}
 
 -- Gameplay controls suppressed each tick while the emote wheel is open so L1/R1,
 -- Circle/B, Triangle/Y and Right Stick do not open the weapon wheel, punch or spin the camera.
@@ -2463,8 +2459,8 @@ local function wheel_input()
         wheel_cancelled = true
         return
     end
-    if settings.pad_button ~= "Y" and pad_pressed("Y") then
-        enqueue({ kind = "sync" })
+    if key_pressed(settings.sync_key) or (settings.pad_button ~= "Y" and pad_pressed("Y")) then
+        toast("Crowd sync is not in the PengVIn version yet")
     end
     if wheel_scroll ~= 0 then
         -- Fortnite convention: scroll down (negative delta) = next page (+1), scroll up = previous (-1)
@@ -2642,10 +2638,6 @@ vise.on_tick(function(dt: number)
         hold_down = false
         hold_t = 0
         return
-    end
-
-    if not ui.wheel_open and settings.wheel_key ~= settings.sync_key and key_pressed(settings.sync_key) then
-        enqueue({ kind = "sync" })
     end
 
     if wheel_blocked_vehicle then
@@ -2879,9 +2871,10 @@ local function with_font(f, fn)
 end
 
 local function text_centered(x: number, y: number, s: string, r: number, g: number, b: number, a: number)
-    local w, h = vise.ui.measure_text(s)
-    vise.ui.draw_text(x - w / 2 + 1.5, y - h / 2 + 1.5, s, 0, 0, 0, a * 0.7)
-    vise.ui.draw_text(x - w / 2, y - h / 2, s, r, g, b, a)
+    -- PengVIn: the host centres the line itself
+    local _, h = vise.ui.measure_text(s)
+    vise.ui.draw_text_centered(x + 1.5, y - h / 2 + 1.5, s, 0, 0, 0, a * 0.7)
+    vise.ui.draw_text_centered(x, y - h / 2, s, r, g, b, a)
 end
 
 -- splits a label into at most two lines that fit max_w
@@ -2913,7 +2906,7 @@ local function draw_wheel(vw: number, vh: number)
     local x0, y0 = cx - size / 2, cy - size / 2
     local page = pages[ui.page]
 
-    vise.ui.draw_rect(0, 0, vw, vh, 0, 0, 0, 0.25)
+    -- PengVIn: no dimming of the whole screen, which its overlay would repaint every frame
     if not vise.ui.draw_image(RDR_DIR .. "wheel_bg.png", x0, y0, size, size, 1, 1, 1, 0.96) then
         vise.ui.draw_rect(x0, y0, size, size, 0.15, 0.16, 0.24, 0.92, size / 2)
     end
@@ -2994,13 +2987,12 @@ local function draw_wheel(vw: number, vh: number)
 
     -- hints under the wheel
     with_font(fonts.small, function()
-        local sync = if sync_on then "NPC SYNC ON" else "NPC SYNC"
         local page_pad = if settings.pad_page_mode == "BUMPERS" then "L1-R1" else "L2-R2"
         text_centered(cx, y0 + size + 22,
             `1-8 / RIGHT STICK  SELECT     SCROLL / {page_pad} / , .  PAGE     0 / CIRCLE  CANCEL`,
             0.85, 0.85, 0.9, 0.95)
         text_centered(cx, y0 + size + 44,
-            `{sync} ({settings.sync_key} / TRIANGLE)     RESET / UNSTUCK (R / SQUARE)`,
+            "STOP AND RESET (R / SQUARE)",
             0.95, 0.86, 0.55, 0.95)
     end)
 end
@@ -3034,9 +3026,12 @@ vise.ui.on_hud(function()
     if not ui.wheel_open and prewarm_idx <= #prewarm_list then
         local last = math.min(#prewarm_list, prewarm_idx + 1)
         for i = prewarm_idx, last do
-            pcall(vise.ui.draw_image, prewarm_list[i], 0, 0, 1, 1, 1, 1, 1, 0)
+            -- PengVIn: nil until the host has read the picture
+            if vise.ui.draw_image(prewarm_list[i], 0, 0, 1, 1, 1, 1, 1, 0) == nil then
+                break
+            end
+            prewarm_idx = i + 1
         end
-        prewarm_idx = last + 1
     end
     if ui.wheel_open then
         draw_wheel(vw, vh)
@@ -3104,4 +3099,4 @@ vise.on_unload(function(reason: string)
     end
 end)
 
-vise.log(TAG .. `ready: hold {settings.wheel_key} (or {settings.pad_button}) for the emote wheel, {settings.sync_key} for NPC sync`)
+vise.log(TAG .. `ready: hold {settings.wheel_key} (or {settings.pad_button}) for the emote wheel`)
